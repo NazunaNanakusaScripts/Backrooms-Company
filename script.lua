@@ -64,7 +64,7 @@ track(screen.Destroying:Connect(shutdown))
 local PLATFORM_NAME = "NazunaAntiVoidPlate"
 local PLATFORM_Y = -1.55
 local SAFE_ZONE = Vector3.new(53.47, 3.90, 15.86)
-local AUTO_SAFE_DISTANCE = 2
+local AUTO_SAFE_DISTANCE = 6
 local platform
 
 local function removePlatform()
@@ -364,7 +364,12 @@ local esp = {
     title = "ESP", names = {"Monster", "Items"},
     enabled = {Monster = true, Items = true},
 }
-local tps = {title = "Teleports", names = {"Safe Zone (M)", "Return to Saved Position (Y)"}}
+local handsFullOption = "Auto Safe Zone (HandsFull)"
+local tps = {
+    title = "Teleports",
+    names = {"Safe Zone (M)", "Return to Saved Position (Y)", handsFullOption},
+    enabled = {[handsFullOption] = false},
+}
 local fast = {title = "Shortcuts", names = {"M · Safe Zone"}, enabled = {["M · Safe Zone"] = true}}
 local others = {
     title = "Movement & Alerts",
@@ -389,7 +394,7 @@ local function anchorOf(object)
 end
 
 local markerFolder = make("Folder", Workspace, {Name = "OpenSourceHighlights"})
-local targets, markers, monsterTags = {}, {}, {}
+local targets, markers, nameTags = {}, {}, {}
 local containers = {}
 
 local function indexContainer(object)
@@ -422,27 +427,27 @@ end
 
 local function refreshMarkers()
     local wanted = {}
-    for monster, tag in pairs(monsterTags) do
-        if not targets[monster] or not esp.enabled.Monster then
+    for object, tag in pairs(nameTags) do
+        local target = targets[object]
+        if not target or not esp.enabled[target.category] then
             tag:Destroy()
-            monsterTags[monster] = nil
+            nameTags[object] = nil
         end
     end
     for object, target in pairs(targets) do
         if esp.enabled[target.category] then
-            if target.category == "Monster" then
-                local tag = monsterTags[object]
-                if not tag then
-                    tag = make("BillboardGui", screen, {AlwaysOnTop = true, Size = UDim2.fromOffset(150, 24),
-                        StudsOffsetWorldSpace = Vector3.new(0, 3, 0)})
-                    local caption = label(tag, "Caption", "", UDim2.new(), UDim2.fromScale(1, 1), colors.Monster, 14)
-                    caption.TextXAlignment = Enum.TextXAlignment.Center
-                    caption.TextStrokeTransparency = 0.2
-                    monsterTags[object] = tag
-                end
-                tag.Caption.Text = "[MONSTER] " .. target.caption
-                tag.Adornee = anchorOf(object)
+            local tag = nameTags[object]
+            if not tag then
+                tag = make("BillboardGui", screen, {AlwaysOnTop = true, Size = UDim2.fromOffset(200, 24),
+                    StudsOffsetWorldSpace = Vector3.new(0, 3, 0)})
+                local caption = label(tag, "Caption", "", UDim2.new(), UDim2.fromScale(1, 1), colors[target.category], 14)
+                caption.TextXAlignment = Enum.TextXAlignment.Center
+                caption.TextStrokeTransparency = 0.2
+                nameTags[object] = tag
             end
+            tag.Caption.Text = target.category == "Monster" and "[MONSTER] " .. target.caption or target.caption
+            tag.Caption.TextColor3 = colors[target.category]
+            tag.Adornee = anchorOf(object)
             if object:IsA("BasePart") or object:IsA("Model") then
                 wanted[object] = target
             else
@@ -485,7 +490,6 @@ local function refreshMarkers()
 end
 
 local lastNearby = -math.huge
-local monsterAnchors = {}
 local function scanTargets(now)
     local found = {}
     for container in pairs(containers) do
@@ -496,7 +500,6 @@ local function scanTargets(now)
         end
     end
     targets = {}
-    table.clear(monsterAnchors)
     local nearest, nearestName = math.huge, nil
     local character = player.Character
     local rootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -504,10 +507,7 @@ local function scanTargets(now)
         local anchor = anchorOf(object)
         if anchor then
             targets[object] = target
-            if target.category == "Monster" then
-                monsterAnchors[object] = anchor
-            end
-            if monsterAnchors[object] and rootPart then
+            if target.category == "Monster" and rootPart then
                 local distance = (anchor.Position - rootPart.Position).Magnitude
                 if distance < nearest then
                     nearest, nearestName = distance, target.caption
@@ -663,17 +663,81 @@ local function setOther(name, enabled)
     end
 end
 
+local function monsterWithinRange(container, position)
+    for _, object in ipairs(container:GetChildren()) do
+        if object:IsA("Folder") then
+            if monsterWithinRange(object, position) then return true end
+        elseif object:IsA("Model") and not Players:GetPlayerFromCharacter(object) then
+            local anchor = anchorOf(object)
+            if anchor and (anchor.Position - position).Magnitude <= AUTO_SAFE_DISTANCE then return true end
+        end
+    end
+    return false
+end
+
 local function updateAutoSafeZone()
     if not others.enabled["Auto Safe Zone"] then return end
     local _, part = livingCharacter()
     if not part then return end
-    for monster, anchor in pairs(monsterAnchors) do
-        if anchor:IsDescendantOf(monster) and monster:FindFirstAncestor("SpawnedEntities")
-            and monster:IsDescendantOf(Workspace) and (anchor.Position - part.Position).Magnitude <= AUTO_SAFE_DISTANCE then
+    for container in pairs(containers) do
+        if container.Name == "SpawnedEntities" and monsterWithinRange(container, part.Position) then
             goToSafeZone()
             return
         end
     end
+end
+
+local stopHandsFullWatcher
+do
+    local matches, nameConnections = {}, {}
+    local nextCheck = 0
+
+    local function watch(object)
+        if not object:IsA("GuiObject") or object:IsDescendantOf(screen) or nameConnections[object] then return end
+        local function updateName()
+            matches[object] = object.Name == "HandsFull" or nil
+        end
+        nameConnections[object] = object:GetPropertyChangedSignal("Name"):Connect(updateName)
+        updateName()
+    end
+    local function unwatch(object)
+        if nameConnections[object] then
+            nameConnections[object]:Disconnect()
+            nameConnections[object] = nil
+        end
+        matches[object] = nil
+    end
+    track(pg.DescendantAdded:Connect(watch))
+    track(pg.DescendantRemoving:Connect(unwatch))
+    for _, object in ipairs(pg:GetDescendants()) do watch(object) end
+    stopHandsFullWatcher = function()
+        for object in pairs(nameConnections) do unwatch(object) end
+    end
+
+    local function isVisible(object)
+        local node = object
+        local hasGuiLayer = false
+        while node and node ~= pg do
+            if node:IsA("GuiObject") and not node.Visible then return false end
+            if node:IsA("LayerCollector") then
+                if not node.Enabled then return false end
+                hasGuiLayer = true
+            end
+            node = node.Parent
+        end
+        return node == pg and hasGuiLayer
+    end
+
+    track(RunService.Heartbeat:Connect(function()
+        if not tps.enabled[handsFullOption] or os.clock() < nextCheck then return end
+        for object in pairs(matches) do
+            if isVisible(object) and livingCharacter() then
+                goToSafeZone()
+                nextCheck = os.clock() + 5
+                return
+            end
+        end
+    end))
 end
 
 local nav = scroll(body, "Sections")
@@ -745,9 +809,10 @@ local function paintRow(i)
     if not row then return end
     local rule = sections[active]
     local on = rule.enabled and rule.enabled[row.name]
-    row.button.Text = (rule == tps or rule == itemTp) and "TP" or rule == extras and "LINK" or (on and "ON" or "OFF")
-    row.button.BackgroundColor3 = (on or not rule.enabled) and mint or rgb(56, 66, 70)
-    row.button.TextColor3 = (on or not rule.enabled) and ink or paper
+    local isTeleport = rule == itemTp or (rule == tps and row.name ~= handsFullOption)
+    row.button.Text = isTeleport and "TP" or rule == extras and "LINK" or (on and "ON" or "OFF")
+    row.button.BackgroundColor3 = (on or isTeleport or not rule.enabled) and mint or rgb(56, 66, 70)
+    row.button.TextColor3 = (on or isTeleport or not rule.enabled) and ink or paper
     row.frame.BackgroundColor3 = i == selected and rgb(40, 72, 65) or rgb(19, 27, 32)
     row.edge.Color = i == selected and rgb(183, 166, 231) or rgb(90, 96, 119)
     row.edge.Transparency = i == selected and 0.25 or 0.76
@@ -807,7 +872,7 @@ local function activate(index)
     if not row then return end
     selectRow(index, false)
     local rule = sections[active]
-    if rule == tps then
+    if rule == tps and row.name ~= handsFullOption then
         if index == 1 then goToSafeZone() else returnToPosition() end
     elseif rule == itemTp then
         teleportToItem(row.model)
@@ -897,7 +962,11 @@ local function bulkButton(caption, side, enabled)
         local rule = sections[active]
         if not rule.enabled then return end
         for index, row in ipairs(rows) do
-            if rule == others then setOther(row.name, enabled) else rule.enabled[row.name] = enabled end
+            if rule == others then
+                setOther(row.name, enabled)
+            elseif rule ~= tps or row.name == handsFullOption then
+                rule.enabled[row.name] = enabled
+            end
             paintRow(index)
         end
         if rule == esp then refreshMarkers() end
@@ -1021,6 +1090,7 @@ ContextActionService:BindActionAtPriority(actionName, handleKey, false,
     Enum.ContextActionPriority.High.Value + 1, table.unpack(bindings))
 
 onShutdown = function()
+    stopHandsFullWatcher()
     ContextActionService:UnbindAction(actionName)
     setOther("Noclip (N)", false)
     setOther("Fast Speed", false)
@@ -1033,11 +1103,11 @@ scanTargets(os.clock())
 
 local scanElapsed = 0
 track(RunService.Heartbeat:Connect(function(dt)
+    updateAutoSafeZone()
     scanElapsed = scanElapsed + dt
     if scanElapsed >= 0.35 then
         scanElapsed = 0
         scanTargets(os.clock())
         refreshItemRows()
     end
-    updateAutoSafeZone()
 end))
